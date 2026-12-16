@@ -1,10 +1,11 @@
+/** @OnlyCurrentDoc */
 /**
  * Front Desk Schedule — shared storage
  * Paste into Extensions → Apps Script of a Google Sheet, then Deploy → New deployment → Web app.
  *   Execute as: Me      Who has access: Anyone
  * Viewing is open to anyone with the page; saving needs the PIN below.
  */
-const EDIT_PIN = 'CHANGE-ME';   // ← pick a PIN for managers
+const EDIT_PIN = 'CHANGE-ME';   // live PIN is set only in the deployed script   // ← pick a PIN for managers
 
 function doGet() {
   const cfgSheet = sheet_('Config'), daySheet = sheet_('Days');
