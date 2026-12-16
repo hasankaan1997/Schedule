@@ -346,8 +346,8 @@ async function pull(){
     if (data.config){
       state = Object.assign(clone(DEFAULT_STATE), data.config, { days: data.days || {} });
     } else {
-      // empty Sheet: first run → seed it with what we have
-      state.days = Object.assign(state.days, data.days || {});
+      // empty Sheet: first run → seed it with the current team (ignore any old browser copy)
+      state = Object.assign(clone(DEFAULT_STATE), { days: data.days || {} });
       synced = {}; schedulePush(0);
     }
     if (data.config) markSynced();
