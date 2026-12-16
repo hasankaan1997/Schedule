@@ -197,6 +197,9 @@ textarea.inp{font-family:'DM Mono',monospace;font-size:12px;min-height:150px}
 
 <script>
 /* ================= constants ================= */
+/* Paste the Apps Script web-app URL here. Empty = saves only in this browser. */
+const SYNC_URL = '';
+
 const STORE_KEY = 'fd_schedule_v2';
 const OLD_KEY   = 'fd_schedule_weeks';
 const OLD_BASE  = [2025, 3, 5];           // old app week 0 started Sat 5 Apr 2025
@@ -218,7 +221,7 @@ const DEFAULT_STATE = {
     {id:'e7', name:'Donavan',        section:'Front Desk Agent',    active:true},
     {id:'e8', name:'Brett',          section:'Night Audit',         active:true},
   ],
-  presets: ['OFF','REQUEST OFF','VACATION','7AM-3PM','7AM-4PM','10AM-6PM','11AM-5PM','12PM-8PM','3PM-11PM','5PM-11PM','11PM-7AM'],
+  presets: ['OFF','REQUEST OFF','VACATION','7AM-11AM','7AM-3PM','7AM-4PM','11AM-5PM','12PM-6PM','1PM-9PM','3PM-11PM','5PM-11PM','6PM-11PM','11PM-7AM'],
   notes: 'No changes without management approval  ·  Time-off requests 2 weeks in advance via UKG Dimensions  ·  Shifts >6 hrs require a 30-min meal break',
   days: {}   // "YYYY-MM-DD": { arr, dep, so, s: { empId: "7AM-3PM" } }
 };
@@ -302,24 +305,97 @@ const clone = o => JSON.parse(JSON.stringify(o));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid = () => 'e' + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
 
+/* ---------- storage: Google Sheet (shared) + browser cache ---------- */
+let synced = {};          // last version the Sheet has, per day + config
+let syncState = 'idle';   // idle | saving | error | offline
+let pushTimer = null, pushing = false;
+const cfgOf = st => { const c = Object.assign({}, st); delete c.days; return JSON.stringify(c); };
+
 function load(){
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw){ state = Object.assign(clone(DEFAULT_STATE), JSON.parse(raw)); return; }
+    if (raw){
+      state = Object.assign(clone(DEFAULT_STATE), JSON.parse(raw));
+      const sy = localStorage.getItem(STORE_KEY + '_synced');
+      if (sy) synced = JSON.parse(sy); else markSynced();
+      return;
+    }
   } catch(e){}
-  state = clone(DEFAULT_STATE);
-  // auto-migrate from the old app if it ran on this same site
+  state = clone(DEFAULT_STATE); markSynced();
+}
+function cache(){ try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); localStorage.setItem(STORE_KEY + '_synced', JSON.stringify(synced)); } catch(e){} }
+function markSynced(){
+  synced = { cfg: cfgOf(state) };
+  Object.keys(state.days).forEach(k => synced[k] = JSON.stringify(state.days[k]));
+}
+function changes(){
+  const out = {}; let n = 0;
+  Object.keys(state.days).forEach(k => { const j = JSON.stringify(state.days[k]); if (j !== synced[k]){ out[k] = state.days[k]; n++; } });
+  const cfg = cfgOf(state);
+  return { days: out, config: cfg !== synced.cfg ? JSON.parse(cfg) : null, count: n + (cfg !== synced.cfg ? 1 : 0) };
+}
+
+async function pull(){
+  if (!SYNC_URL) return;
+  if (pushing) return;
+  if (changes().count){ schedulePush(0); return; } // send local edits first, never overwrite them
   try {
-    const old = localStorage.getItem(OLD_KEY);
-    if (old){ migrateOld(JSON.parse(old), true); toast('Imported your old schedule from this browser'); }
-  } catch(e){}
+    const r = await fetch(SYNC_URL + '?t=' + Date.now());
+    const data = await r.json();
+    if (changes().count || pushing) return;
+    if (data.config){
+      state = Object.assign(clone(DEFAULT_STATE), data.config, { days: data.days || {} });
+    } else {
+      // empty Sheet: first run → seed it with what we have
+      state.days = Object.assign(state.days, data.days || {});
+      synced = {}; schedulePush(0);
+    }
+    if (data.config) markSynced();
+    cache(); lastSaved = new Date(); syncState = 'idle';
+    if (!document.getElementById('overlay').classList.contains('open') && !popCtx) render(); else renderSub();
+  } catch(e){ syncState = 'offline'; renderSub(); }
 }
-function save(){
-  try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); lastSaved = new Date(); }
-  catch(e){ toast('Could not save — storage full or blocked'); }
-  renderSub();
+
+function getPin(force){
+  let pin = force ? '' : (localStorage.getItem('fd_pin') || '');
+  if (!pin){ pin = prompt('Enter the schedule edit PIN') || ''; if (pin) try { localStorage.setItem('fd_pin', pin); } catch(e){} }
+  return pin;
 }
-function saveSoon(){ clearTimeout(saveTimer); saveTimer = setTimeout(save, 250); }
+async function push(retried){
+  const ch = changes(); if (!ch.count) return;
+  if (!SYNC_URL){ lastSaved = new Date(); renderSub(); return; }
+  const pin = getPin(false);
+  if (!pin){ revert(); return; }
+  pushing = true; syncState = 'saving'; renderSub();
+  const snapshot = {}; Object.keys(ch.days).forEach(k => snapshot[k] = JSON.stringify(ch.days[k]));
+  const cfgSnap = ch.config ? JSON.stringify(ch.config) : null;
+  try {
+    const r = await fetch(SYNC_URL, { method:'POST', body: JSON.stringify({ pin, days: ch.days, config: ch.config }) });
+    const res = await r.json();
+    if (res.error === 'pin'){
+      try { localStorage.removeItem('fd_pin'); } catch(e){}
+      pushing = false;
+      if (!retried && getPin(true)) return push(true);
+      alert('Wrong PIN — your change was not saved.');
+      return revert();
+    }
+    if (!res.ok) throw new Error(res.error || 'save failed');
+    Object.assign(synced, snapshot); if (cfgSnap) synced.cfg = cfgSnap;
+    lastSaved = new Date(); syncState = 'idle'; cache();
+  } catch(e){
+    syncState = 'error'; schedulePush(8000);       // keep trying
+  }
+  pushing = false; renderSub();
+  if (changes().count) schedulePush(300);
+}
+function schedulePush(ms){ clearTimeout(pushTimer); pushTimer = setTimeout(push, ms); }
+async function revert(){ toast('Not saved — PIN needed to edit'); state = clone(DEFAULT_STATE); markSynced(); try { localStorage.removeItem(STORE_KEY); } catch(e){}
+  try { const r = await fetch(SYNC_URL + '?t=' + Date.now()); const d = await r.json();
+    if (d.config){ state = Object.assign(clone(DEFAULT_STATE), d.config, { days: d.days || {} }); markSynced(); } } catch(e){}
+  render(); }
+
+function save(){ cache(); schedulePush(SYNC_URL ? 700 : 0); renderSub(); }
+function saveSoon(){ save(); }
 
 function day(k, create){
   if (!state.days[k] && create) state.days[k] = {arr:0, dep:0, so:0, s:{}};
@@ -332,13 +408,10 @@ function setShift(k, id, v){
 }
 
 /* old format: { "0": { arrivals[7], departures[7], stayover[7], sections:[{name, employees:[{name, shifts[7]}]}] }, ... } */
-function migrateOld(old, replaceRoster){
+function migrateOld(old){
   const base = new Date(...OLD_BASE);
   const byName = {}; state.employees.forEach(e => byName[e.name.toLowerCase()] = e);
-  if (replaceRoster){ state.employees = []; Object.keys(byName).forEach(k => delete byName[k]); }
   const idxs = Object.keys(old).map(Number).filter(n => !isNaN(n)).sort((a,b) => a-b);
-  const latest = idxs[idxs.length-1];
-  const seenLatest = new Set();
   idxs.forEach(i => {
     const w = old[i]; if (!w) return;
     const ws = addDays(base, i*7);
@@ -347,19 +420,18 @@ function migrateOld(old, replaceRoster){
       d.arr = +(w.arrivals||[])[j] || 0; d.dep = +(w.departures||[])[j] || 0; d.so = +(w.stayover||[])[j] || 0;
     }
     (w.sections||[]).forEach(sec => {
-      if (!state.sections.includes(sec.name)) state.sections.push(sec.name);
       (sec.employees||[]).forEach(emp => {
         const nk = emp.name.trim().toLowerCase();
         let e = byName[nk];
-        if (!e){ e = {id:uid(), name:emp.name.trim(), section:sec.name, active:false}; byName[nk] = e; state.employees.push(e); }
-        if (i === latest){ e.section = sec.name; seenLatest.add(e.id); }
+        if (!e){ // "Ethan" → "Ethan Hamilton" if only one current person starts with that name
+          const m = state.employees.filter(x => x.name.toLowerCase().split(' ')[0] === nk.split(' ')[0]);
+          if (m.length === 1 && !nk.includes(' ')) e = m[0];
+        }
+        if (!e){ e = {id:uid(), name:emp.name.trim(), section:state.sections.includes(sec.name) ? sec.name : state.sections[0], active:false}; byName[nk] = e; state.employees.push(e); }
         (emp.shifts||[]).forEach((s,j) => setShift(keyOf(addDays(ws,j)), e.id, s));
       });
     });
   });
-  state.employees.forEach(e => { if (seenLatest.has(e.id)) e.active = true; });
-  // keep section order, then the latest-week order
-  state.employees.sort((a,b) => state.sections.indexOf(a.section) - state.sections.indexOf(b.section));
   save();
 }
 
@@ -379,7 +451,12 @@ function renderSub(){
   const ws = weekStart, we = addDays(ws, 6);
   document.getElementById('week-label').textContent = `${fmt(ws)} – ${fmt(we)} ${we.getFullYear()}`;
   const thisWeek = keyOf(weekStartOf(new Date())) === keyOf(ws);
-  const t = lastSaved ? `<span class="saved">● saved ${lastSaved.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}</span>` : '';
+  const tm = lastSaved ? lastSaved.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}) : '';
+  const where = SYNC_URL ? 'synced' : 'saved on this computer';
+  const t = syncState === 'saving' ? '<span style="color:var(--text3)">● saving…</span>'
+          : syncState === 'error' ? '<span style="color:var(--danger)">● not saved yet — retrying</span>'
+          : syncState === 'offline' ? '<span style="color:var(--danger)">● offline — showing last copy</span>'
+          : lastSaved ? `<span class="saved">● ${where} ${tm}</span>` : '';
   document.getElementById('sub').innerHTML = `${thisWeek ? 'This week' : 'Week of ' + fmt(ws) + ' ' + ws.getFullYear()} ${t ? ' · ' + t : ''}`;
 }
 
@@ -608,7 +685,7 @@ function openData(){
   const n = Object.keys(state.days).filter(k => Object.keys(state.days[k].s).length).length;
   openModal(`
     <h3>Backup</h3>
-    <div class="desc">Your schedule saves automatically in this browser (${n} days with shifts). Download a backup now and then — clearing browser data or switching computers won't carry it over.</div>
+    <div class="desc">${SYNC_URL ? 'Your schedule saves automatically to the shared Google Sheet' : 'Your schedule saves automatically in this browser'} (${n} days with shifts). A backup file is a handy extra copy.</div>
     <div class="data-block"><p>Download everything as one small file.</p><button class="btn btn-accent" onclick="exportJSON()">Download backup</button></div>
     <div class="data-block"><p>Restore a backup file, or bring in your <b>old schedule .html file</b> — weeks are matched to their real dates.</p><button class="btn" onclick="pickFile()">Import file…</button></div>
     <div class="modal-foot"><button class="btn" onclick="closeModal()">Close</button></div>`);
@@ -629,15 +706,14 @@ document.getElementById('file-in').addEventListener('change', async e => {
       const ta = doc.getElementById('embedded-data');
       if (!ta || !ta.value.trim()) throw new Error('No schedule data found in that file');
       const old = JSON.parse(ta.value);
-      const replace = !Object.keys(state.days).length;
-      migrateOld(old, replace);
+      migrateOld(old);
       toast('Old schedule imported');
     } else {
       const obj = JSON.parse(text);
       if (obj.v === 2 && obj.days){
         if (!confirm('Replace everything here with this backup?')) return;
         state = Object.assign(clone(DEFAULT_STATE), obj); save(); toast('Backup restored');
-      } else { migrateOld(obj, !Object.keys(state.days).length); toast('Old schedule imported'); }
+      } else { migrateOld(obj); toast('Old schedule imported'); }
     }
     closeModal(); render();
   } catch(err){ alert('Could not import: ' + err.message); }
@@ -652,6 +728,9 @@ function toast(msg){
 load();
 const hashKey = location.hash.slice(1);
 weekStart = weekStartOf(/^\d{4}-\d{2}-\d{2}$/.test(hashKey) ? parseKey(hashKey) : new Date());
+pull();
+setInterval(pull, 60000);
+window.addEventListener('focus', pull);
 window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (/^\d{4}-\d{2}-\d{2}$/.test(h)){ weekStart = weekStartOf(parseKey(h)); render(); } });
 render();
 </script>
